@@ -378,7 +378,7 @@ function errEsc(e) {
 }
 
 /* ---------- constantes ---------- */
-const TIPOS_SERVICIO = ['Incendio estructural', 'Incendio vehicular', 'Incendio de pastizal / forestal', 'Accidente de tránsito', 'Rescate', 'Inundación / anegamiento', 'Árbol caído / riesgo estructural', 'Materiales peligrosos', 'Fuga de gas', 'Asistencia a evacuados', 'Servicio especial', 'Falsa alarma', 'Otro'];
+const TIPOS_SERVICIO = ['Incendio estructural', 'Incendio vehicular', 'Incendio de pastizal / forestal', 'Accidente de tránsito', 'Rescate', 'Inundación / anegamiento', 'Árbol caído / riesgo estructural', 'Materiales peligrosos', 'Fuga de gas', 'Riesgo eléctrico', 'Asistencia a evacuados', 'Servicio especial', 'Falsa alarma', 'Otro'];
 const LOCALIDADES = ['Brandsen', 'Jeppener', 'Altamirano', 'Gómez', 'Oliden', 'Samborombón'];
 const ESTADOS_UNIDAD = ['Disponible', 'En servicio', 'Fuera de servicio'];
 const NIVELES = ['Bajo', 'Medio', 'Alto', 'Crítico'];
@@ -970,10 +970,16 @@ function dotParaGuardar(st) {
   return { unidades: st.unidades.filter(u => u !== MEDIOS), dotacion, personal: [...pers], aCargo: pers.has(st.aCargo) ? st.aCargo : '' };
 }
 const asignadoA = (st, pid) => st.unidades.find(u => st.asig[u]?.personal.includes(pid));
+// unidades que siguen en el servicio (las derivadas a otro quedan en el registro, pero ya no están acá)
+const unidadesActivas = s => (s.unidades || []).filter(u => !s.derivadas?.[u]);
+function personalActivo(s) {
+  if (!s.dotacion || !Object.keys(s.derivadas || {}).length) return s.personal || [];
+  return Object.entries(s.dotacion).filter(([u]) => !s.derivadas[u]).flatMap(([, a]) => a.personal || []);
+}
 // personas que están en un servicio EN CURSO (salvo el que se está editando)
 function ocupados(excepto = '') {
   const m = new Map();
-  D.servicios.forEach(s => { if (s.estado !== 'En curso' || s.anulado || s.id === excepto) return; (s.personal || []).forEach(p => m.set(p, s)); });
+  D.servicios.forEach(s => { if (s.estado !== 'En curso' || s.anulado || s.id === excepto) return; personalActivo(s).forEach(p => m.set(p, s)); });
   return m;
 }
 let OCU = new Map();   // se recalcula en cada redibujado
@@ -1079,9 +1085,10 @@ function textoDotacion(s, conNombres = true) {
   const dot = s.dotacion || (s.personal?.length ? { [s.unidades?.[0] || MEDIOS]: { personal: s.personal } } : {});
   return Object.entries(dot).map(([u, a]) => {
     const n = (a.personal || []).length;
-    if (!conNombres) return `${nomUnidadD(u)} (${n})`;
+    const d = s.derivadas?.[u], der = d ? ` → derivada ${d.hora} a ${d.destino}` : '';
+    if (!conNombres) return `${nomUnidadD(u)} (${n})${der}`;
     const extra = [a.jefe ? 'Jefe: ' + nomPersona(a.jefe) : '', a.chofer ? 'Chofer: ' + nomPersona(a.chofer) : ''].filter(Boolean).join(', ');
-    return `${nomUnidadD(u)}: ${(a.personal || []).map(nomPersona).join('; ') || 'sin personal'}${extra ? ' [' + extra + ']' : ''}`;
+    return `${nomUnidadD(u)}: ${(a.personal || []).map(nomPersona).join('; ') || 'sin personal'}${extra ? ' [' + extra + ']' : ''}${der}`;
   }).join(' | ');
 }
 
@@ -1173,7 +1180,7 @@ function prepararServicios() {
 function accionServ(e) {
   const b = e.target.closest('button[data-sacc]'); if (!b) return;
   const s = byId('servicios', b.closest('[data-id]').dataset.id); if (!s) return;
-  ({ despachar: despacharServ, cerrar: cerrarServ, editar: editarServ, anular: anularServ, restaurar: restaurarServ })[b.dataset.sacc](s);
+  ({ despachar: despacharServ, derivar: derivarUnidad, cerrar: cerrarServ, editar: editarServ, anular: anularServ, restaurar: restaurarServ })[b.dataset.sacc](s);
 }
 
 function renderChipsNuevo() { $('#nuDot')?._pintar?.(); }
@@ -1201,6 +1208,8 @@ function servHTML(s, conCheck = true) {
       <div class="btns">
         ${s.anulado ? (admin ? '<button class="btn chico" data-sacc="restaurar">Restaurar</button>' : '') : `
         ${s.estado === 'Pendiente' ? '<button class="btn prim chico" data-sacc="despachar">Despachar</button>' : ''}
+        ${s.estado === 'Pendiente' && unidadesDerivables().length ? '<button class="btn chico" data-sacc="derivar">Derivar unidad en servicio</button>' : ''}
+        ${s.estado === 'En curso' && unidadesDerivables(s).length ? '<button class="btn chico" data-sacc="derivar">Derivar unidad</button>' : ''}
         ${s.estado !== 'Cerrado' ? '<button class="btn verde chico" data-sacc="cerrar">Retorno y cierre</button>' : ''}
         <button class="btn chico" data-sacc="editar">Editar</button>
         ${admin ? '<button class="btn chico" data-sacc="anular">Anular</button>' : ''}`}
@@ -1232,6 +1241,63 @@ function despacharServ(s) {
   b.update(doc(db, 'servicios', s.id), { estado: 'En curso', horaSalida: s.horaSalida || ahora() });
   (s.unidades || []).forEach(u => byId('unidades', u) && b.update(doc(db, 'unidades', u), { estado: 'En servicio', servicioId: s.id }));
   b.commit().catch(errEsc); toast('Despachado');
+}
+/* ---------- derivar una unidad en servicio a otro servicio ---------- */
+const servicioDeUnidad = u => { const s = u?.estado === 'En servicio' && u.servicioId ? byId('servicios', u.servicioId) : null; return s && s.estado === 'En curso' && !s.anulado ? s : null; };
+function unidadesDerivables(origen = null) {
+  return D.unidades.filter(u => { const s = servicioDeUnidad(u); return s && (!origen || s.id === origen.id); }).sort((a, b) => cmpNat(a.codigo, b.codigo));
+}
+const nomServ = s => `${s.tipo} — ${s.direccion}`;
+function derivarUnidad(s) {
+  const desdeOrigen = s.estado === 'En curso';
+  const us = unidadesDerivables(desdeOrigen ? s : null);
+  const destinos = desdeOrigen ? vigentes().filter(x => x.id !== s.id && x.estado !== 'Cerrado')
+    .sort((a, b) => (b.estado === 'Pendiente') - (a.estado === 'Pendiente') || ordenServ(a, b)) : [s];
+  if (!us.length) { toast('No hay unidades en servicio para derivar.', true); return; }
+  if (!destinos.length) { toast('No hay otro servicio pendiente o en curso. Registrá primero el aviso nuevo.', true); return; }
+  const html = `<div class="grid">
+      <label class="ancho">Unidad a derivar<select name="unidad">${us.map(u => `<option value="${esc(u.id)}">${esc(u.codigo)}${desdeOrigen ? '' : ' (ahora en ' + esc(nomServ(servicioDeUnidad(u))) + ')'}</option>`).join('')}</select></label>
+      <label class="ancho">Servicio de destino<select name="destino">${destinos.map(d => `<option value="${esc(d.id)}">${d.estado === 'Pendiente' ? 'PENDIENTE' : 'En curso'} · ${esc(d.horaLlamado)} · ${esc(nomServ(d))}</option>`).join('')}</select></label>
+      <label>Hora de derivación<span class="hora"><input type="time" name="horaDeriv" value="${ahora()}" required><button type="button" data-ahora="horaDeriv">Ahora</button></span></label>
+    </div>
+    <div class="muted" style="margin-top:8px">La unidad pasa con toda su dotación. Si el destino está pendiente, queda despachado. En el servicio de origen queda registrado que intervino y a qué hora se derivó.</div>`;
+  abrirDialogo(desdeOrigen ? `Derivar unidad — ${nomServ(s)}` : `Derivar unidad a — ${nomServ(s)}`, html, form => {
+    const uid = form.elements.unidad.value, hora = form.elements.horaDeriv.value || ahora();
+    const u = byId('unidades', uid), origen = servicioDeUnidad(u), destino = byId('servicios', form.elements.destino.value);
+    if (!origen || (desdeOrigen && origen.id !== s.id)) { toast('Esa unidad ya no está en el servicio de origen.', true); return false; }
+    if (!destino || destino.anulado || destino.estado === 'Cerrado' || destino.id === origen.id) { toast('El servicio de destino ya no está disponible.', true); return false; }
+
+    const st = dotDesdeServicio(destino), trae = dotDesdeServicio(origen).asig[uid] || { jefe: '', chofer: '', personal: [] };
+    let otras = [];
+    if (destino.estado === 'Pendiente') {              // unidades que ya estaban asignadas al pendiente
+      otras = st.unidades.filter(x => x !== uid && x !== MEDIOS && byId('unidades', x));
+      const noLibres = otras.filter(x => byId('unidades', x).estado !== 'Disponible');
+      otras = otras.filter(x => !noLibres.includes(x));
+      const aviso = [otras.length ? `También salen las unidades ya asignadas: ${otras.map(nomUnidad).join(', ')}.` : '',
+        noLibres.length ? `Se quitan de este servicio por no estar disponibles: ${noLibres.map(nomUnidad).join(', ')}.` : ''].filter(Boolean).join('\n');
+      if (aviso && !confirm(aviso + '\n\n¿Continuar?')) return false;
+      st.unidades = st.unidades.filter(x => !noLibres.includes(x));
+    }
+    const previa = st.asig[uid] || { jefe: '', chofer: '', personal: [] };
+    st.unidades.forEach(x => { if (x !== uid && !destino.derivadas?.[x]) st.asig[x].personal = st.asig[x].personal.filter(p => !trae.personal.includes(p)); });
+    if (!st.unidades.includes(uid)) st.unidades.push(uid);
+    st.asig[uid] = { jefe: trae.jefe || previa.jefe, chofer: trae.chofer || previa.chofer, personal: trae.personal.length ? [...trae.personal] : [...previa.personal] };
+    if (!st.aCargo) st.aCargo = trae.jefe;
+
+    const cambiosDest = { ...dotParaGuardar(st), estado: 'En curso', horaSalida: destino.horaSalida || hora };
+    if (destino.derivadas?.[uid]) { const { [uid]: _, ...resto } = destino.derivadas; cambiosDest.derivadas = resto; }   // vuelve a un servicio anterior
+    const derivadas = { ...(origen.derivadas || {}), [uid]: { hora, a: destino.id, destino: nomServ(destino) } };
+    const b = writeBatch(db);
+    b.update(doc(db, 'servicios', origen.id), { derivadas });
+    b.update(doc(db, 'servicios', destino.id), cambiosDest);
+    [uid, ...otras].forEach(x => b.update(doc(db, 'unidades', x), { estado: 'En servicio', servicioId: destino.id }));
+    b.commit().catch(errEsc);
+    toast(`${u.codigo} derivada a ${nomServ(destino)}`);
+    if (!unidadesActivas({ ...origen, derivadas }).length) setTimeout(() => {
+      const o = byId('servicios', origen.id);
+      if (o && o.estado === 'En curso' && confirm(`En "${nomServ(o)}" no queda ninguna unidad.\n\n¿Cerrar ese servicio ahora?\n(Cancelar: sigue en curso)`)) cerrarServ(o);
+    }, 300);
+  });
 }
 function liberarUnidades(b, s, soloEstas = null) {
   D.unidades.filter(u => (soloEstas ? soloEstas.includes(u.id) : true) && (u.servicioId === s.id || ((s.unidades || []).includes(u.id) && u.estado === 'En servicio' && !u.servicioId)))
@@ -1296,13 +1362,16 @@ function editarServ(s) {
     if (dirCambio && coordsIgual && s.geoAprox) { cambios.lat = ''; cambios.lng = ''; reubicar = true; }   // cambió la dirección
     if (reubicar) setTimeout(() => ubicarServicio(s.id, cambios.direccion, cambios.localidad), 300);
     Object.assign(cambios, dotParaGuardar(st));
+    const act = byId('servicios', s.id) || s;       // por si se derivó una unidad con el diálogo abierto
+    const derivadas = Object.fromEntries(Object.entries(act.derivadas || {}).filter(([u]) => cambios.unidades.includes(u)));
+    if (act.derivadas) cambios.derivadas = derivadas;
     cambios.resultado = leerResultado(form);
     const b = writeBatch(db);
     b.update(doc(db, 'servicios', s.id), cambios);
     // mantener el estado de las unidades coherente con el servicio
     const antes = s.unidades || [], ahoraU = cambios.unidades;
     if (cambios.estado === 'En curso') {
-      ahoraU.filter(u => byId('unidades', u)?.servicioId !== s.id).forEach(u => byId('unidades', u) && b.update(doc(db, 'unidades', u), { estado: 'En servicio', servicioId: s.id }));
+      ahoraU.filter(u => !derivadas[u] && byId('unidades', u)?.servicioId !== s.id).forEach(u => byId('unidades', u) && b.update(doc(db, 'unidades', u), { estado: 'En servicio', servicioId: s.id }));
       liberarUnidades(b, s, antes.filter(u => !ahoraU.includes(u)));
     } else if (s.estado === 'En curso') liberarUnidades(b, s);
     b.commit().catch(errEsc);
