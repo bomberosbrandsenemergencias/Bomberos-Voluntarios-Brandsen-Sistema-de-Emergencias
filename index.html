@@ -115,6 +115,16 @@ table.inf th{background:#f3f4f6}
 .b-anul{background:#111;color:#fff}
 .vul{color:#b91c1c;font-weight:600}
 .aviso{background:#fef3c7;border:1px solid #fcd34d;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:14px}
+#btnSon{white-space:nowrap}
+#btnSon.falta{background:#fde047!important;color:#111!important;font-weight:700;animation:titila 1s step-end infinite}
+#alertas{background:#fde047;color:#111;padding:8px 12px;max-height:45vh;overflow:auto}
+#alertas.titila{animation:titilaFondo 1s step-end infinite}
+#alertas .al{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 0;font-size:15px}
+#alertas .al>div{flex:1;min-width:200px}
+#alertas .btn{color:#111;background:#fff}
+@keyframes titila{50%{opacity:.45}}
+@keyframes titilaFondo{50%{background:#fff}}
+@media (prefers-reduced-motion:reduce){#alertas.titila,#btnSon.falta{animation:none}}
 @media print{
   body *{visibility:hidden}
   #informe,#informe *{visibility:visible}
@@ -145,9 +155,11 @@ table.inf th{background:#f3f4f6}
       <h1>🚒 COE Brandsen</h1>
       <span class="pill" id="pill">En línea</span>
       <span class="quien" id="quien"></span>
+      <button id="btnSon" hidden></button>
       <button id="btnSalir">Salir</button>
     </header>
     <nav id="nav"></nav>
+    <div id="alertas" role="alert" hidden></div>
   </div>
   <main>
 
@@ -443,7 +455,7 @@ $('#fLogin').addEventListener('submit', async e => {
 async function salir(msg) {
   subs.forEach(u => u()); subs = [];
   try { if (auth.currentUser) await Promise.race([deleteDoc(doc(db, 'sesiones', auth.currentUser.uid)), new Promise(r => setTimeout(r, 2500))]); } catch { }
-  localStorage.removeItem('coe_perfil');
+  ['coe_perfil', 'coe_base', 'coe_avisos'].forEach(k => localStorage.removeItem(k));
   try { await signOut(auth); } catch { }
   try { await terminate(db); await clearIndexedDbPersistence(db); } catch { }
   if (msg) sessionStorage.setItem('coe_msg', msg);
@@ -498,6 +510,7 @@ function iniciarApp() {
     escuchar('eventos', collection(db, 'eventos'));
     escuchar('evacuados', query(collection(db, 'evacuados'), where('centro', '==', perfil.centro || '-')));
   }
+  if (esAdmin) iniciarAlertas();
   irA(tabs[0][0]);
 }
 
@@ -505,8 +518,97 @@ function escuchar(col, ref) {
   subs.push(onSnapshot(ref, { includeMetadataChanges: true }, snap => {
     D[col] = snap.docs.map(d => ({ id: d.id, ...d.data(), _pend: d.metadata.hasPendingWrites }));
     if (col === 'centros' || col === 'servicios') desdeCache = snap.metadata.fromCache;
+    if (perfil.rol === 'admin' && (col === 'centros' || col === 'evacuados')) vigilarCentros(col, snap.metadata.fromCache);
     programarRender();
   }, errLectura));
+}
+/* ---------- alertas de los centros (sonido + titilado) — solo administrador ---------- */
+const leerLS = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } };
+const guardarLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { } };
+let base = leerLS('coe_base', {});          // último estado conocido: nec = necesidades por centro, ev = evacuados alojados (solo ids)
+let avisos = leerLS('coe_avisos', {});      // avisos sin ver, por centro
+let sonidoOn = leerLS('coe_sonido', true), audio = null;
+function vigilarCentros(col, deCache) {
+  const clave = col === 'centros' ? 'nec' : 'ev', antes = base[clave];
+  const docs = col === 'centros' ? D.centros : D.evacuados.filter(e => e.activo && !e.anulado);
+  const foto = d => col === 'centros' ? { n: d.necesidades || [], t: d.necesidadesNota || '' } : ((d.vulnerable || []).length ? 1 : 0);
+  if (!antes) { if (!deCache) { base[clave] = Object.fromEntries(docs.map(d => [d.id, foto(d)])); guardarLS('coe_base', base); } return; }   // primera vez: no avisa lo ya cargado
+  const propios = docs.filter(d => d._pend);
+  if (deCache) { if (propios.length) { propios.forEach(d => antes[d.id] = foto(d)); guardarLS('coe_base', base); } return; }
+  let urgente = false, hay = false;
+  const avisar = (cid, cambio) => {
+    const a = avisos[cid] ??= { nec: [], ing: 0, esp: 0 };
+    a.nec = [...new Set([...a.nec, ...(cambio.nec || [])])]; a.ing += cambio.ing || 0; a.esp += cambio.esp || 0; a.hora = ahora();
+    hay = true; if (cambio.nec || cambio.esp) urgente = true;
+  };
+  docs.forEach(d => {
+    if (d._pend) return;                     // lo cargó este mismo equipo
+    const a = antes[d.id], f = foto(d);
+    if (col === 'centros') {
+      const nuevas = f.n.filter(x => !(a?.n || []).includes(x)); if (f.t && f.t !== (a?.t || '')) nuevas.push(f.t);
+      if (nuevas.length) avisar(d.id, { nec: nuevas });
+    } else if (a === undefined) avisar(d.centro, { ing: 1, esp: f });
+    else if (f && !a) avisar(d.centro, { esp: 1 });
+  });
+  base[clave] = Object.fromEntries(docs.map(d => [d.id, foto(d)])); guardarLS('coe_base', base);
+  if (hay) { guardarLS('coe_avisos', avisos); pintarAlertas(); sonar(urgente); notificar(); }
+}
+const avisoUrgente = () => Object.values(avisos).some(a => a.nec.length || a.esp);
+const textoAviso = a => [a.nec.length ? 'Necesita: ' + a.nec.join(', ') : '', a.ing ? `${a.ing} ingreso${a.ing > 1 ? 's' : ''} nuevo${a.ing > 1 ? 's' : ''}` : '',
+  a.esp ? `⚠ ${a.esp} con atención especial` : ''].filter(Boolean).join(' · ');
+function pintarAlertas() {
+  const ids = Object.keys(avisos), caja = $('#alertas');
+  caja.hidden = !ids.length; caja.classList.toggle('titila', !!ids.length);
+  caja.innerHTML = ids.map(id => `<div class="al" data-id="${esc(id)}"><div>🔔 <b>${esc(nomCentro(id) || 'Centro')}</b> <span>(${esc(avisos[id].hora)})</span><br>${esc(textoAviso(avisos[id]))}</div>
+    <button class="btn chico" data-al="ver">Ver centro</button><button class="btn chico" data-al="visto">Visto</button></div>`).join('');
+}
+function pintarSonido() {
+  const b = $('#btnSon'), falta = sonidoOn && audio?.state !== 'running';
+  b.hidden = false; b.classList.toggle('falta', falta);
+  b.textContent = !sonidoOn ? '🔕 Sin sonido' : falta ? '🔔 Tocá para activar sonido' : '🔔 Sonido';
+  b.title = sonidoOn ? 'Alertas de los centros con sonido. Tocá para silenciar.' : 'Alertas silenciadas. Tocá para activar el sonido.';
+}
+async function activarAudio() {              // el navegador solo permite sonido después de un toque o clic
+  if (!sonidoOn) return;
+  try { if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); audio.onstatechange = pintarSonido; } if (audio.state !== 'running') await audio.resume(); } catch { }
+  pintarSonido();
+}
+function sonar(urgente) {
+  if (!sonidoOn || audio?.state !== 'running') return;
+  const notas = urgente ? [880, 660, 880, 660, 880, 660] : [740, 988], t0 = audio.currentTime + 0.02;
+  notas.forEach((hz, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = t0 + i * 0.22;
+    o.type = urgente ? 'square' : 'sine'; o.frequency.value = hz;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(urgente ? 0.35 : 0.5, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.21);
+  });
+}
+function notificar() {                       // cartel del sistema si la pestaña no está a la vista (sin datos de personas)
+  try {
+    if (!document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const n = new Notification('COE Brandsen — aviso de centro', { body: Object.entries(avisos).map(([id, a]) => `${nomCentro(id) || 'Centro'}: ${textoAviso(a)}`).join('\n'), tag: 'coe-centros', renotify: true });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch { }
+}
+function iniciarAlertas() {
+  const titulo = document.title;
+  pintarSonido(); pintarAlertas();
+  ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, e => { if (!e.target.closest?.('#btnSon') && audio?.state !== 'running') activarAudio(); }));
+  $('#btnSon').addEventListener('click', async () => {
+    if (sonidoOn && audio?.state === 'running') { sonidoOn = false; guardarLS('coe_sonido', false); pintarSonido(); toast('Alertas sin sonido (siguen titilando)'); return; }
+    sonidoOn = true; guardarLS('coe_sonido', true); await activarAudio(); sonar(false); toast('Sonido activado');
+    try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission(); } catch { }
+  });
+  $('#alertas').addEventListener('click', e => {
+    const b = e.target.closest('[data-al]'); if (!b) return;
+    const id = b.closest('[data-id]').dataset.id;
+    delete avisos[id]; guardarLS('coe_avisos', avisos); pintarAlertas();
+    if (b.dataset.al === 'ver') { centroSel = id; irA('centros'); $('#centroDetalle').scrollIntoView({ behavior: 'smooth' }); }
+  });
+  window.addEventListener('storage', e => { if (e.key === 'coe_avisos') { avisos = leerLS('coe_avisos', {}); pintarAlertas(); } });
+  setInterval(() => { if (avisoUrgente()) sonar(true); }, 6000);      // lo urgente se repite hasta tocar "Visto"
+  let alt = false;
+  setInterval(() => { const n = Object.keys(avisos).length; alt = !alt; document.title = n && alt ? `🔔 (${n}) AVISO DE CENTRO` : titulo; }, 1000);
 }
 function errLectura(e) {
   console.error(e);
@@ -532,6 +634,7 @@ function renderTodo() {
   OCU = ocupados();
   renderPill();
   llenarSelects();
+  if (perfil.rol === 'admin' && Object.keys(avisos).length) pintarAlertas();
   RENDER[tabActual]?.();
 }
 
