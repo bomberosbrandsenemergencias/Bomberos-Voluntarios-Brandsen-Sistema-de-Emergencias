@@ -80,6 +80,8 @@ textarea{resize:vertical}
 .kpi .l{font-size:12.5px;color:var(--gris)}
 .dos{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
 .dos>.card{margin-bottom:0}
+.tabPend{border-left:5px solid #f59e0b}.tabCurso{border-left:5px solid #dc2626}
+#tabCerr .serv{opacity:.8}
 details.alta{margin-top:10px;border-top:1px dashed var(--borde);padding-top:8px}
 details.alta summary{cursor:pointer;color:var(--azul);font-weight:600}
 details.alta form{margin-top:8px}
@@ -167,6 +169,10 @@ table.inf th{background:#f3f4f6}
   <section id="tab-tablero" hidden>
     <div id="avisoBk"></div>
     <div class="kpis" id="kpis"></div>
+    <div class="card tabPend"><h3>⏳ Pendientes <span class="badge b-Pendiente" id="nPend">0</span></h3><div id="tabPend"></div></div>
+    <div class="card tabCurso"><h3>🚒 En curso <span class="badge b-En-curso" id="nCurso">0</span></h3><div id="tabServ"></div></div>
+    <div class="card"><h3>✅ Cerrados recientes <span class="muted" style="font-weight:400">(hoy y ayer)</span></h3><div id="tabCerr"></div></div>
+    <div class="card"><h3>Situación</h3><div id="tabSit"></div></div>
     <div class="card"><h3>Clima ahora — Estación Bomberos Brandsen</h3>
       <div class="meteo chico">
         <figure><img data-meteo="OutsideTemp" alt="Temperatura">Temperatura</figure>
@@ -176,10 +182,6 @@ table.inf th{background:#f3f4f6}
         <figure><img data-meteo="Rain" alt="Lluvia">Lluvia</figure>
       </div>
       <div class="muted" style="margin-top:6px"><a href="https://clima.gestic.com.ar/brandsen/" target="_blank" rel="noopener">Ver página completa de la estación</a> · se actualiza sola cada 5 minutos</div>
-    </div>
-    <div class="dos">
-      <div class="card"><h3>Servicios abiertos</h3><div id="tabServ"></div></div>
-      <div class="card"><h3>Situación</h3><div id="tabSit"></div></div>
     </div>
   </section>
 
@@ -1714,7 +1716,13 @@ function renderTablero() {
     kpi(`${u('Disponible')}<span style="font-size:15px;color:var(--gris)"> / ${D.unidades.length}</span>`, `unidades disponibles · ${u('En servicio')} en servicio`, '#15803d') +
     kpi(`${pr.filter(p => !OCU.has(p.id)).length}<span style="font-size:15px;color:var(--gris)"> / ${pr.length}</span>`, `bomberos disponibles / presentes · ${pr.filter(p => !OCU.has(p.id) && p.chofer).length} choferes y ${pr.filter(p => !OCU.has(p.id) && p.jerarquico).length} jerárq. libres`, '#15803d') +
     kpi(evAct.length, `evacuados en ${new Set(evAct.map(e => e.centro)).size} centro(s) · ${evAct.filter(e => !e.mayor).length} menores · ${evAct.filter(e => (e.vulnerable || []).length).length} con atención especial`, '#1d4ed8');
-  $('#tabServ').innerHTML = abiertos.length ? abiertos.slice(0, 30).map(s => servHTML(s, false)).join('') : '<div class="vacio">No hay servicios abiertos.</div>';
+  const pend = abiertos.filter(s => s.estado === 'Pendiente'), curso = abiertos.filter(s => s.estado === 'En curso');
+  const ayer = fechaLocal(new Date(Date.now() - 864e5));
+  const cerr = vigentes().filter(s => s.estado === 'Cerrado' && s.fecha >= ayer).sort((a, b) => cmpNat(b.fecha + (b.horaRetorno || b.horaLlamado), a.fecha + (a.horaRetorno || a.horaLlamado)));
+  $('#nPend').textContent = pend.length; $('#nCurso').textContent = curso.length;
+  $('#tabPend').innerHTML = pend.length ? pend.slice(0, 30).map(s => servHTML(s, false)).join('') : '<div class="vacio">No hay avisos pendientes.</div>';
+  $('#tabServ').innerHTML = curso.length ? curso.slice(0, 30).map(s => servHTML(s, false)).join('') : '<div class="vacio">No hay servicios en curso.</div>';
+  $('#tabCerr').innerHTML = cerr.length ? cerr.slice(0, 20).map(s => servHTML(s, false)).join('') + (cerr.length > 20 ? `<div class="muted">Mostrando 20 de ${cerr.length}. El resto está en Servicios.</div>` : '') : '<div class="vacio">No hay servicios cerrados hoy ni ayer.</div>';
   const rio = [...D.rio].sort(TABLAS.rio.orden)[0];
   const riesgos = D.riesgo.filter(r => r.nivel === 'Alto' || r.nivel === 'Crítico').sort(TABLAS.riesgo.orden);
   const centros = D.centros.filter(c => c.abierto);
@@ -1726,7 +1734,7 @@ function renderTablero() {
     ${D.centros.filter(c => faltantesCentro(c).length).map(c => `<div style="margin-top:4px" class="vul">${esc(c.nombre)} necesita: ${esc(faltantesCentro(c).join(', '))}</div>`).join('')}
     ${situacion.pronostico ? `<div style="margin-top:6px;white-space:pre-wrap"><b>Pronóstico:</b> ${esc(situacion.pronostico)}</div>` : ''}`;
 }
-$('#tabServ').addEventListener('click', e => accionServ(e));
+['#tabServ', '#tabPend', '#tabCerr'].forEach(id => $(id).addEventListener('click', e => accionServ(e)));
 
 /* =====================================================================
    REPORTES Y EXPORTACIÓN
