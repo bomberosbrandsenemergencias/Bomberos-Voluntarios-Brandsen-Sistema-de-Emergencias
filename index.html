@@ -1339,11 +1339,23 @@ function renderListaServ() {
   renderLote();
 }
 
-function despacharServ(s) {
-  const b = writeBatch(db);
-  b.update(doc(db, 'servicios', s.id), { estado: 'En curso', horaSalida: s.horaSalida || ahora() });
-  (s.unidades || []).forEach(u => byId('unidades', u) && b.update(doc(db, 'unidades', u), { estado: 'En servicio', servicioId: s.id }));
-  b.commit().catch(errEsc); toast('Despachado');
+function despacharServ(s) {             // abre la ventana para elegir unidades y dotación antes de despachar
+  const st = dotDesdeServicio(s);
+  const html = `<div class="muted">${esc(s.tipo)} — ${esc(s.direccion)}${s.localidad ? ', ' + esc(s.localidad) : ''} · llamado ${esc(s.horaLlamado)}</div>
+    <div class="grid" style="margin-top:6px"><label>Hora de salida<span class="hora"><input type="time" name="horaSalida" value="${esc(s.horaSalida || ahora())}" required><button type="button" data-ahora="horaSalida">Ahora</button></span></label></div>
+    <div id="despDot"></div>`;
+  abrirDialogo('Despachar servicio', html, form => {
+    const act = byId('servicios', s.id);
+    if (!act || act.anulado || act.estado !== 'Pendiente') { toast('Este servicio ya no está pendiente.', true); return; }
+    const dg = dotParaGuardar(st);
+    if (!Object.keys(dg.dotacion).length && !confirm('No marcaste ninguna unidad. ¿Despachar igual?')) return false;
+    const sinChofer = dg.unidades.filter(u => !dg.dotacion[u].chofer);
+    if (sinChofer.length && !confirm(`La unidad ${sinChofer.map(nomUnidad).join(', ')} no tiene chofer asignado. ¿Despachar igual?`)) return false;
+    const b = writeBatch(db);
+    b.update(doc(db, 'servicios', s.id), { ...dg, estado: 'En curso', horaSalida: form.elements.horaSalida.value || ahora() });
+    dg.unidades.forEach(u => byId('unidades', u) && b.update(doc(db, 'unidades', u), { estado: 'En servicio', servicioId: s.id }));
+    b.commit().catch(errEsc); toast('Despachado');
+  }, cuerpo => montarDot($('#despDot', cuerpo), st, { excepto: s.id }));
 }
 /* ---------- derivar una unidad en servicio a otro servicio ---------- */
 const servicioDeUnidad = u => { const s = u?.estado === 'En servicio' && u.servicioId ? byId('servicios', u.servicioId) : null; return s && s.estado === 'En curso' && !s.anulado ? s : null; };
